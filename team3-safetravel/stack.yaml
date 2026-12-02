@@ -1,7 +1,7 @@
 AWSTemplateFormatVersion: '2010-09-09'
 Description: >-
-  hannctl team3 SafeTravel - 재난 접속 폭주와 공격 대응
-  (VPC, ALB + WAF, EC2 Auto Scaling, RDS MariaDB, Secrets Manager, EKS 노드 그룹)
+  hannctl team3 SafeTravel - disaster traffic surge and attack response
+  (VPC, ALB + WAF, EC2 Auto Scaling, RDS MariaDB, Secrets Manager, EKS node group)
 
 # 이 파일 하나로 AWS 인프라 전체를 만든다.
 # EKS 내부(Deployment, Service, HPA)는 eks-setup.sh 가 만든다.
@@ -11,7 +11,7 @@ Parameters:
     Type: String
     AllowedValues: [Count, Block]
     Default: Count
-    Description: Count = 탐지만 하고 통과시킴, Block = 탐지한 요청을 차단
+    Description: Count = detect only (allow), Block = block detected requests
 
 Conditions:
   WafBlock: !Equals [!Ref WafMode, Block]
@@ -557,7 +557,7 @@ Resources:
 
 Outputs:
   AlbUrl:
-    Description: 서비스 주소 (브라우저로 열기)
+    Description: Service URL (open in a browser)
     Value: !Sub http://${Alb.DNSName}
   ClusterName:
     Value: !Ref EksCluster
