@@ -1,0 +1,1012 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  hannctl AutoContain (LearnHub) - automatic detection, isolation and forensics of a compromised web server
+  (VPC, ALB, EC2 Auto Scaling, Resolver query logs, VPC Flow Logs, GuardDuty, EventBridge, Step Functions, S3 Object Lock, DNS Firewall)
+
+# 이 파일 하나로 실습 인프라 전체를 만든다.
+# 수강생 샘플 데이터 업로드와 실습용 명령(~/autocontain.env)은 setup.sh 가 만든다.
+
+Parameters:
+  GuardDutyMode:
+    Type: String
+    AllowedValues: [Create, Existing]
+    Default: Create
+    Description: Create = enable GuardDuty in this region for the lab, Existing = GuardDuty is already enabled (use its findings only)
+  DnsFirewallMode:
+    Type: String
+    AllowedValues: ['Off', Block]
+    Default: 'Off'
+    Description: Off = C&C domain list is not applied, Block = DNS Firewall blocks the C&C domain for the whole VPC
+  AlertEmail:
+    Type: String
+    Default: ''
+    Description: Optional e-mail address for incident alerts (leave empty to skip)
+
+Conditions:
+  CreateGuardDuty: !Equals [!Ref GuardDutyMode, Create]
+  FirewallBlock: !Equals [!Ref DnsFirewallMode, Block]
+  HasEmail: !Not [!Equals [!Ref AlertEmail, '']]
+
+Mappings:
+  Lab:
+    C2:
+      Domain: guarddutyc2activityb.com   # GuardDuty 가 C&C 통신 시험용으로 공개한 도메인
+
+Resources:
+  # ── 네트워크
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.40.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags: [{ Key: Name, Value: hannctl-ac-vpc }]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: hannctl-ac-igw }]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.0.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: hannctl-ac-public-a }]
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.1.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: hannctl-ac-public-b }]
+  AppA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.10.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: hannctl-ac-app-a }]
+  AppB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.11.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: hannctl-ac-app-b }]
+  ForensicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.20.0/24
+      AvailabilityZone: !Select [0, !GetAZs '']
+      Tags: [{ Key: Name, Value: hannctl-ac-forensic-a }]
+  ForensicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.40.21.0/24
+      AvailabilityZone: !Select [1, !GetAZs '']
+      Tags: [{ Key: Name, Value: hannctl-ac-forensic-b }]
+
+  NatEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: hannctl-ac-nat-eip }]
+  Nat:
+    Type: AWS::EC2::NatGateway
+    DependsOn: IgwAttach
+    Properties:
+      AllocationId: !GetAtt NatEip.AllocationId
+      SubnetId: !Ref PublicA
+      Tags: [{ Key: Name, Value: hannctl-ac-nat }]
+
+  PublicRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: hannctl-ac-public-rt }] }
+  PublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties: { RouteTableId: !Ref PublicRt, DestinationCidrBlock: 0.0.0.0/0, GatewayId: !Ref Igw }
+  PublicAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRt }
+  PublicBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRt }
+
+  AppRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: hannctl-ac-app-rt }] }
+  AppDefault:
+    Type: AWS::EC2::Route
+    Properties: { RouteTableId: !Ref AppRt, DestinationCidrBlock: 0.0.0.0/0, NatGatewayId: !Ref Nat }
+  AppAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppA, RouteTableId: !Ref AppRt }
+  AppBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref AppB, RouteTableId: !Ref AppRt }
+
+  ForensicRt:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: hannctl-ac-forensic-rt }] }
+  ForensicAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ForensicA, RouteTableId: !Ref ForensicRt }
+  ForensicBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref ForensicB, RouteTableId: !Ref ForensicRt }
+
+  # 포렌식 서브넷 NACL: 앱 서브넷에서 오는 트래픽은 SSM 엔드포인트(443)만 허용하고 나머지는 거부
+  ForensicNacl:
+    Type: AWS::EC2::NetworkAcl
+    Properties: { VpcId: !Ref Vpc, Tags: [{ Key: Name, Value: hannctl-ac-forensic-nacl }] }
+  ForensicNaclInEndpoint:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ForensicNacl, RuleNumber: 100, Protocol: 6, RuleAction: allow, CidrBlock: 10.40.10.0/23, PortRange: { From: 443, To: 443 } }
+  ForensicNaclInDenyApp:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ForensicNacl, RuleNumber: 110, Protocol: -1, RuleAction: deny, CidrBlock: 10.40.10.0/23 }
+  ForensicNaclInAll:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ForensicNacl, RuleNumber: 200, Protocol: -1, RuleAction: allow, CidrBlock: 0.0.0.0/0 }
+  ForensicNaclOutAll:
+    Type: AWS::EC2::NetworkAclEntry
+    Properties: { NetworkAclId: !Ref ForensicNacl, RuleNumber: 100, Protocol: -1, RuleAction: allow, CidrBlock: 0.0.0.0/0, Egress: true }
+  ForensicANacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref ForensicA, NetworkAclId: !Ref ForensicNacl }
+  ForensicBNacl:
+    Type: AWS::EC2::SubnetNetworkAclAssociation
+    Properties: { SubnetId: !Ref ForensicB, NetworkAclId: !Ref ForensicNacl }
+
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref AppRt, !Ref ForensicRt]
+
+  EndpointSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: hannctl-ac-endpoint-sg
+      GroupDescription: SSM interface endpoints (HTTPS from inside the VPC)
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 10.40.0.0/16 }
+      Tags: [{ Key: Name, Value: hannctl-ac-endpoint-sg }]
+  SsmEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssm
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ForensicA]
+      SecurityGroupIds: [!Ref EndpointSg]
+  SsmMessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ssmmessages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ForensicA]
+      SecurityGroupIds: [!Ref EndpointSg]
+  Ec2MessagesEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.ec2messages
+      VpcEndpointType: Interface
+      PrivateDnsEnabled: true
+      SubnetIds: [!Ref ForensicA]
+      SecurityGroupIds: [!Ref EndpointSg]
+
+  # ── 보안 그룹
+  AlbSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: hannctl-ac-alb-sg
+      GroupDescription: ALB - HTTP from the internet
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: hannctl-ac-alb-sg }]
+  WebSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: hannctl-ac-web-sg
+      GroupDescription: Web servers - HTTP from the ALB only, no SSH
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, SourceSecurityGroupId: !Ref AlbSg }
+      Tags: [{ Key: Name, Value: hannctl-ac-web-sg }]
+  # 격리 1단계: 모든 트래픽 허용 (VPC 내부 연결을 추적되지 않는 상태로 바꾼다)
+  UntrackSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: hannctl-ac-untrack-sg
+      GroupDescription: Isolation step 1 - allow all so that existing in-VPC flows become untracked
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - { IpProtocol: '-1', CidrIp: 0.0.0.0/0 }
+      SecurityGroupEgress:
+        - { IpProtocol: '-1', CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: hannctl-ac-untrack-sg }]
+  # 격리 2단계: 들어오고 나가는 규칙이 하나도 없다
+  IsolationSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: hannctl-ac-isolation-sg
+      GroupDescription: Isolation step 2 - no inbound and no outbound
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: icmp, FromPort: -1, ToPort: -1, CidrIp: 127.0.0.1/32, Description: placeholder that removes the default allow-all egress }
+      Tags: [{ Key: Name, Value: hannctl-ac-isolation-sg }]
+  ForensicSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: hannctl-ac-forensic-sg
+      GroupDescription: Forensic server - no inbound, HTTPS out to endpoints only
+      VpcId: !Ref Vpc
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
+      Tags: [{ Key: Name, Value: hannctl-ac-forensic-sg }]
+
+  # ── 데이터 · 증거 보관소
+  # 수강생 데이터: VPC 엔드포인트를 거친 요청만 읽을 수 있다
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub hannctl-ac-data-${AWS::AccountId}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - { ServerSideEncryptionByDefault: { SSEAlgorithm: aws:kms }, BucketKeyEnabled: true }
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadOnlyThroughVpcEndpoint
+            Effect: Deny
+            Principal: '*'
+            Action: s3:GetObject
+            Resource: !Sub ${DataBucket.Arn}/*
+            Condition: { StringNotEquals: { aws:SourceVpce: !Ref S3Endpoint } }
+
+  # 증거 보관소: Object Lock(거버넌스 모드, 1일) + 버전 관리 + KMS 암호화
+  EvidenceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub hannctl-ac-evidence-${AWS::AccountId}
+      ObjectLockEnabled: true
+      ObjectLockConfiguration:
+        ObjectLockEnabled: Enabled
+        Rule: { DefaultRetention: { Mode: GOVERNANCE, Days: 1 } }
+      VersioningConfiguration: { Status: Enabled }
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - { ServerSideEncryptionByDefault: { SSEAlgorithm: aws:kms }, BucketKeyEnabled: true }
+      LifecycleConfiguration:
+        Rules:
+          - Id: archive-after-90-days
+            Status: Enabled
+            Transitions: [{ StorageClass: GLACIER, TransitionInDays: 90 }]
+      PublicAccessBlockConfiguration: { BlockPublicAcls: true, BlockPublicPolicy: true, IgnorePublicAcls: true, RestrictPublicBuckets: true }
+
+  # ── 웹 서비스
+  WebRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: hannctl-ac-web-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: read-student-data
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: s3:GetObject, Resource: !Sub '${DataBucket.Arn}/*' }
+  WebProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { InstanceProfileName: hannctl-ac-web-profile, Roles: [!Ref WebRole] }
+
+  Alb:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: hannctl-ac-alb
+      Scheme: internet-facing
+      Subnets: [!Ref PublicA, !Ref PublicB]
+      SecurityGroups: [!Ref AlbSg]
+  WebTg:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: hannctl-ac-web-tg
+      VpcId: !Ref Vpc
+      Port: 80
+      Protocol: HTTP
+      TargetType: instance
+      HealthCheckPath: /health
+      HealthCheckIntervalSeconds: 5
+      HealthCheckTimeoutSeconds: 4
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: '30' }   # 드레이닝: 처리 중인 요청을 30초 동안 마무리
+  Listener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref Alb
+      Port: 80
+      Protocol: HTTP
+      DefaultActions: [{ Type: forward, TargetGroupArn: !Ref WebTg }]
+
+  WebLaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: hannctl-ac-web-lt
+      LaunchTemplateData:
+        ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+        InstanceType: t3.micro
+        IamInstanceProfile: { Arn: !GetAtt WebProfile.Arn }
+        SecurityGroupIds: [!Ref WebSg]
+        MetadataOptions: { HttpTokens: required }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: hannctl-ac-web }
+              - { Key: Project, Value: hannctl }
+              - { Key: 'hannctl:scenario', Value: autocontain }
+              - { Key: 'hannctl:role', Value: web }
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: hannctl-ac-web }
+              - { Key: Project, Value: hannctl }
+              - { Key: 'hannctl:scenario', Value: autocontain }
+        UserData:
+          Fn::Base64: !Sub |
+            #!/bin/bash
+            mkdir -p /opt/learnhub
+            cat > /opt/learnhub/app.py <<'APP'
+            import subprocess, time, urllib.request
+            from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+
+            def imds(path):
+                tok = urllib.request.urlopen(urllib.request.Request("http://169.254.169.254/latest/api/token", method="PUT",
+                      headers={"X-aws-ec2-metadata-token-ttl-seconds": "300"}), timeout=2).read().decode()
+                return urllib.request.urlopen(urllib.request.Request("http://169.254.169.254/latest/meta-data/" + path,
+                      headers={"X-aws-ec2-metadata-token": tok}), timeout=2).read().decode()
+
+            INSTANCE, AZ = imds("instance-id"), imds("placement/availability-zone")
+            cache = {"t": 0, "text": "확인 중"}
+
+            def students():
+                if time.time() - cache["t"] > 20:
+                    try:
+                        out = subprocess.check_output(["aws", "s3", "cp", "s3://${DataBucket}/students.csv", "-",
+                                                       "--region", "${AWS::Region}"], timeout=8, stderr=subprocess.DEVNULL).decode()
+                        cache["text"] = "%d명 (S3, VPC 엔드포인트 경유)" % (len(out.strip().splitlines()) - 1)
+                    except Exception:
+                        cache["text"] = "읽기 실패"
+                    cache["t"] = time.time()
+                return cache["text"]
+
+            COURSES = ["AWS 클라우드 입문", "리눅스 서버 운영 기초", "보안 관제(SOC) 실무", "쿠버네티스 시작하기"]
+            PAGE = """<!doctype html><html lang=ko><meta charset=utf-8><title>LearnHub</title>
+            <style>body{{font-family:sans-serif;max-width:720px;margin:30px auto}} .box{{background:#f1edf9;padding:12px}}</style>
+            <h1>📚 LearnHub</h1><p>온라인 강의 플랫폼</p>
+            <div class=box><b>응답한 서버</b>: {inst} ({az})<br><b>수강생 데이터</b>: {stu}</div>
+            <h3>개설 강의</h3><ul>{items}</ul></html>"""
+
+            class H(BaseHTTPRequestHandler):
+                def log_message(self, *a): pass
+                def send(self, code, body, ctype="text/html; charset=utf-8"):
+                    b = body.encode()
+                    self.send_response(code); self.send_header("Content-Type", ctype)
+                    self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+                def do_GET(self):
+                    if self.path == "/health":
+                        return self.send(200, "ok\n", "text/plain")
+                    items = "".join("<li>%s</li>" % c for c in COURSES)
+                    self.send(200, PAGE.format(inst=INSTANCE, az=AZ, stu=students(), items=items))
+
+            ThreadingHTTPServer(("", 80), H).serve_forever()
+            APP
+            cat > /etc/systemd/system/learnhub.service <<'UNIT'
+            [Unit]
+            Description=LearnHub web
+            After=network-online.target
+            [Service]
+            ExecStart=/usr/bin/python3 /opt/learnhub/app.py
+            Restart=always
+            [Install]
+            WantedBy=multi-user.target
+            UNIT
+            systemctl daemon-reload
+            systemctl enable --now learnhub
+
+  WebAsg:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: [AppDefault, S3Endpoint]
+    Properties:
+      AutoScalingGroupName: hannctl-ac-web-asg
+      MinSize: '2'
+      MaxSize: '4'
+      DesiredCapacity: '2'
+      VPCZoneIdentifier: [!Ref AppA, !Ref AppB]
+      LaunchTemplate: { LaunchTemplateId: !Ref WebLaunchTemplate, Version: !GetAtt WebLaunchTemplate.LatestVersionNumber }
+      TargetGroupARNs: [!Ref WebTg]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 60
+      Tags:
+        - { Key: Name, Value: hannctl-ac-web, PropagateAtLaunch: false }
+
+  # ── 포렌식 분석 서버
+  ForensicRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: hannctl-ac-forensic-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }]
+      ManagedPolicyArns: [arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore]
+      Policies:
+        - PolicyName: write-evidence
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: [s3:PutObject, s3:GetObject], Resource: !Sub '${EvidenceBucket.Arn}/*' }
+  ForensicProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { InstanceProfileName: hannctl-ac-forensic-profile, Roles: [!Ref ForensicRole] }
+  ForensicServer:
+    Type: AWS::EC2::Instance
+    DependsOn: [SsmEndpoint, SsmMessagesEndpoint, Ec2MessagesEndpoint, ForensicANacl]
+    Properties:
+      ImageId: '{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}'
+      InstanceType: t3.micro
+      SubnetId: !Ref ForensicA
+      SecurityGroupIds: [!Ref ForensicSg]
+      IamInstanceProfile: !Ref ForensicProfile
+      MetadataOptions: { HttpTokens: required }
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: { VolumeSize: 8, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+      Tags:
+        - { Key: Name, Value: hannctl-ac-forensic }
+        - { Key: 'hannctl:role', Value: forensic }
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          mkdir -p /mnt/evidence
+
+  # ── 로그 수집
+  FlowLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /hannctl/autocontain/flow, RetentionInDays: 7 }
+  FlowLogRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: hannctl-ac-flowlogs-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: vpc-flow-logs.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: write-flow-logs
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents, logs:DescribeLogStreams]
+                Resource: !Sub '${FlowLogGroup.Arn}'
+  FlowLog:
+    Type: AWS::EC2::FlowLog
+    Properties:
+      ResourceId: !Ref Vpc
+      ResourceType: VPC
+      TrafficType: ALL
+      LogDestinationType: cloud-watch-logs
+      LogGroupName: !Ref FlowLogGroup
+      DeliverLogsPermissionArn: !GetAtt FlowLogRole.Arn
+      MaxAggregationInterval: 60   # 기본 600초 → 60초로 줄여 탐지 지연 단축
+      Tags: [{ Key: Name, Value: hannctl-ac-flowlog }]
+
+  DnsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /hannctl/autocontain/dns, RetentionInDays: 7 }
+  DnsLogDelivery:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: hannctl-ac-dns-log-delivery
+      PolicyDocument: !Sub |
+        {"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":{"Service":"delivery.logs.amazonaws.com"},
+         "Action":["logs:CreateLogStream","logs:PutLogEvents"],"Resource":"${DnsLogGroup.Arn}",
+         "Condition":{"StringEquals":{"aws:SourceAccount":"${AWS::AccountId}"}}}]}
+  DnsQueryLog:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfig
+    DependsOn: DnsLogDelivery
+    Properties:
+      Name: hannctl-ac-dns-query-log
+      DestinationArn: !GetAtt DnsLogGroup.Arn
+  DnsQueryLogAssoc:
+    Type: AWS::Route53Resolver::ResolverQueryLoggingConfigAssociation
+    Properties:
+      ResolverQueryLogConfigId: !Ref DnsQueryLog
+      ResourceId: !Ref Vpc
+
+  # ── 탐지 경로 A: 자체 규칙
+  # DNS Firewall 이 이미 막은 질의는 세지 않는다
+  C2DnsFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref DnsLogGroup
+      FilterName: hannctl-ac-c2-dns
+      FilterPattern: !Sub
+        - '{ ($.query_name = "${Domain}.") && ($.firewall_rule_action NOT EXISTS) }'
+        - { Domain: !FindInMap [Lab, C2, Domain] }
+      MetricTransformations:
+        - { MetricNamespace: hannctl/autocontain, MetricName: C2DnsQuery, MetricValue: '1' }
+  C2DnsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: hannctl-ac-c2-dns
+      AlarmDescription: A server queried a known C&C domain
+      Namespace: hannctl/autocontain
+      MetricName: C2DnsQuery
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+  RejectFilter:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref FlowLogGroup
+      FilterName: hannctl-ac-rejected-flows
+      FilterPattern: '[version, account, eni, source, destination, srcport, destport, protocol, packets, bytes, start, end, action="REJECT", status]'
+      MetricTransformations:
+        - { MetricNamespace: hannctl/autocontain, MetricName: RejectedFlows, MetricValue: '1' }
+  RejectAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: hannctl-ac-rejected-flows
+      AlarmDescription: Many rejected connections inside the VPC (possible internal scan)
+      Namespace: hannctl/autocontain
+      MetricName: RejectedFlows
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+  # ── 탐지 경로 B: GuardDuty
+  Detector:
+    Type: AWS::GuardDuty::Detector
+    Condition: CreateGuardDuty
+    Properties:
+      Enable: true
+      FindingPublishingFrequency: FIFTEEN_MINUTES
+      Features:   # 실습에 필요한 기본 탐지(VPC Flow Logs · DNS 로그 · CloudTrail)만 쓰고 추가 기능은 끈다
+        - { Name: S3_DATA_EVENTS, Status: DISABLED }
+        - { Name: EKS_AUDIT_LOGS, Status: DISABLED }
+        - { Name: EBS_MALWARE_PROTECTION, Status: DISABLED }
+        - { Name: RDS_LOGIN_EVENTS, Status: DISABLED }
+        - { Name: LAMBDA_NETWORK_LOGS, Status: DISABLED }
+        - { Name: RUNTIME_MONITORING, Status: DISABLED }
+      Tags:
+        - { Key: Project, Value: hannctl }
+        - { Key: 'hannctl:scenario', Value: autocontain }
+
+  # ── 재발 방지: DNS Firewall
+  C2DomainList:
+    Type: AWS::Route53Resolver::FirewallDomainList
+    Properties:
+      Name: hannctl-ac-c2-domains
+      Domains: [!FindInMap [Lab, C2, Domain]]
+  C2RuleGroup:
+    Type: AWS::Route53Resolver::FirewallRuleGroup
+    Properties:
+      Name: hannctl-ac-c2-block
+      FirewallRules:
+        - { FirewallDomainListId: !Ref C2DomainList, Priority: 100, Action: BLOCK, BlockResponse: NXDOMAIN }
+  C2RuleGroupAssoc:
+    Type: AWS::Route53Resolver::FirewallRuleGroupAssociation
+    Condition: FirewallBlock
+    Properties:
+      Name: hannctl-ac-c2-block
+      FirewallRuleGroupId: !Ref C2RuleGroup
+      VpcId: !Ref Vpc
+      Priority: 101
+
+  # ── 자동 대응
+  AlertTopic:
+    Type: AWS::SNS::Topic
+    Properties: { TopicName: hannctl-ac-alerts }
+  AlertEmailSub:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties: { TopicArn: !Ref AlertTopic, Protocol: email, Endpoint: !Ref AlertEmail }
+
+  LambdaRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: hannctl-ac-lambda-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: lambda.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: incident-response-lambda
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - { Effect: Allow, Action: [logs:CreateLogStream, logs:PutLogEvents], Resource: !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/hannctl-ac-*' }
+              - { Effect: Allow, Action: logs:FilterLogEvents, Resource: !GetAtt DnsLogGroup.Arn }
+              - { Effect: Allow, Action: ec2:DescribeInstances, Resource: '*' }
+              - { Effect: Allow, Action: ssm:GetCommandInvocation, Resource: '*' }
+              - { Effect: Allow, Action: [s3:PutObject, s3:GetObject], Resource: !Sub '${EvidenceBucket.Arn}/*' }
+              - Effect: Allow
+                Action: [ssm:PutParameter, ssm:AddTagsToResource]
+                Resource: !Sub 'arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:parameter/hannctl/autocontain/*'
+
+  FindTargetLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/hannctl-ac-find-target, RetentionInDays: 7 }
+  FindTargetFn:
+    Type: AWS::Lambda::Function
+    DependsOn: FindTargetLogs
+    Properties:
+      FunctionName: hannctl-ac-find-target
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 30
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables:
+          DNS_LOG_GROUP: !Ref DnsLogGroup
+          C2_DOMAIN: !FindInMap [Lab, C2, Domain]
+      Code:
+        ZipFile: |
+          import json, os, time, datetime, boto3
+          logs, ec2 = boto3.client("logs"), boto3.client("ec2")
+
+          def iso(ms):
+              return datetime.datetime.fromtimestamp(ms / 1000, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+          def from_dns_log():
+              pattern = '{ ($.query_name = "%s.") && ($.firewall_rule_action NOT EXISTS) }' % os.environ["C2_DOMAIN"]
+              start, events, token = int(time.time() * 1000) - 15 * 60 * 1000, [], None
+              while True:
+                  kw = dict(logGroupName=os.environ["DNS_LOG_GROUP"], startTime=start, filterPattern=pattern)
+                  if token: kw["nextToken"] = token
+                  r = logs.filter_log_events(**kw)
+                  events += r.get("events", [])
+                  token = r.get("nextToken")
+                  if not token: break
+              hits = {}
+              for e in events:
+                  iid = json.loads(e["message"]).get("srcids", {}).get("instance")
+                  if iid: hits.setdefault(iid, []).append(e["timestamp"])
+              return [(iid, iso(min(ts))) for iid, ts in sorted(hits.items(), key=lambda kv: -max(kv[1]))]
+
+          def handler(event, context):
+              if event.get("source") == "aws.guardduty":
+                  d = event["detail"]
+                  cands = [(d["resource"]["instanceDetails"]["instanceId"], d.get("service", {}).get("eventFirstSeen", event["time"]))]
+                  how = "GuardDuty " + d.get("type", "")
+              else:
+                  cands, how = from_dns_log(), "자체 규칙: C&C 도메인 DNS 질의"
+              for iid, detected in cands:
+                  r = ec2.describe_instances(InstanceIds=[iid])["Reservations"]
+                  if not r: continue
+                  inst = r[0]["Instances"][0]
+                  tags = {t["Key"]: t["Value"] for t in inst.get("Tags", [])}
+                  if tags.get("hannctl:role") != "web" or inst["State"]["Name"] != "running" or "hannctl:incident" in tags:
+                      continue
+                  _, _, _, region, account, _ = context.invoked_function_arn.split(":", 5)
+                  arn = "arn:aws:ec2:%s:%s:instance/%s" % (region, account, iid)
+                  policy = {"Version": "2012-10-17", "Statement": [{
+                      "Sid": "RevokeCompromisedInstanceCredentials", "Effect": "Deny",
+                      "NotAction": ["ssm:*", "ssmmessages:*", "ec2messages:*"], "Resource": "*",
+                      "Condition": {"StringEquals": {"ec2:SourceInstanceARN": arn}}}]}
+                  return {"skip": False, "instanceId": iid, "instanceArn": arn,
+                          "az": inst["Placement"]["AvailabilityZone"], "asg": tags.get("aws:autoscaling:groupName", ""),
+                          "incidentId": "INC-" + time.strftime("%Y%m%d-%H%M%S", time.gmtime()),
+                          "firstSeenAt": detected, "detectedBy": how,
+                          "policyName": "hannctl-ac-revoke-" + iid, "revokePolicy": json.dumps(policy)}
+              return {"skip": True, "reason": "대응할 대상 없음 (이미 격리했거나 실습 웹 서버가 아님)"}
+
+  EvidenceLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/hannctl-ac-evidence, RetentionInDays: 7 }
+  EvidenceFn:
+    Type: AWS::Lambda::Function
+    DependsOn: EvidenceLogs
+    Properties:
+      FunctionName: hannctl-ac-evidence
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 60
+      Role: !GetAtt LambdaRole.Arn
+      Environment:
+        Variables: { EVIDENCE_BUCKET: !Ref EvidenceBucket }
+      Code:
+        ZipFile: |
+          import json, os, hashlib, datetime, boto3
+          s3, ssm = boto3.client("s3"), boto3.client("ssm")
+          B = os.environ["EVIDENCE_BUCKET"]
+
+          def t(s):
+              return datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+
+          def put(key, body):
+              s3.put_object(Bucket=B, Key=key, Body=body, ChecksumAlgorithm="SHA256")
+              return hashlib.sha256(body).hexdigest()
+
+          def handler(event, context):
+              x = event["incident"]
+              inc, iid = x["incidentId"], x["instanceId"]
+              base = "incidents/%s/" % inc
+              files = []
+              cmd = x.get("contain", {}).get("commandId")
+              if cmd:
+                  out = ssm.get_command_invocation(CommandId=cmd, InstanceId=iid)
+                  body = ("# %s %s\n%s" % (iid, out.get("Status"), out.get("StandardOutputContent", ""))).encode()
+                  files.append({"key": base + "volatile.txt", "sha256": put(base + "volatile.txt", body), "bytes": len(body)})
+              first, started, isolated = x["firstSeenAt"], event["startedAt"], x["isolated"]["at"]
+              record = {
+                  "incidentId": inc, "instanceId": iid, "availabilityZone": x["az"], "detectedBy": x["detectedBy"],
+                  "timeline": {"firstSeenAt": first, "detectedAt": started, "isolatedAt": isolated},
+                  "secondsToDetect": int((t(started) - t(first)).total_seconds()),
+                  "secondsToIsolate": int((t(isolated) - t(first)).total_seconds()),
+                  "revokedPolicy": x["policyName"], "snapshots": x.get("snapshots", {}).get("ids", []),
+                  "volatileCommandId": cmd, "files": files}
+              body = json.dumps(record, ensure_ascii=False, indent=2).encode()
+              h = put(base + "record.json", body)
+              put(base + "record.json.sha256", (h + "  record.json\n").encode())
+              summary = ("[%s] isolated %s (%s)\ndetected by: %s\nfirst C2 query: %s\ndetected: %s (+%ds)\n"
+                         "isolated: %s (+%ds)\nsnapshots: %s\nevidence: s3://%s/%s (SHA-256 %s)\nkept until termination is approved"
+                         % (inc, iid, x["az"], x["detectedBy"], first, started, record["secondsToDetect"], isolated,
+                            record["secondsToIsolate"], ", ".join(record["snapshots"]), B, base + "record.json", h))
+              return {"record": base + "record.json", "sha256": h, "summary": summary}
+
+  ApprovalLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: /aws/lambda/hannctl-ac-approval, RetentionInDays: 7 }
+  ApprovalFn:
+    Type: AWS::Lambda::Function
+    DependsOn: ApprovalLogs
+    Properties:
+      FunctionName: hannctl-ac-approval
+      Runtime: python3.12
+      Handler: index.handler
+      Timeout: 10
+      Role: !GetAtt LambdaRole.Arn
+      Code:
+        ZipFile: |
+          import json, boto3
+          def handler(event, context):
+              boto3.client("ssm").put_parameter(
+                  Name="/hannctl/autocontain/approval", Type="String", Overwrite=True,
+                  Value=json.dumps({"incidentId": event["incidentId"], "instanceId": event["instanceId"], "token": event["token"]}))
+              return {"waiting": event["incidentId"]}
+
+  StateMachineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: hannctl-ac-sfn-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: states.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: contain-compromised-instance
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: [!GetAtt FindTargetFn.Arn, !GetAtt EvidenceFn.Arn, !GetAtt ApprovalFn.Arn]
+              - Effect: Allow
+                Action: [ec2:ModifyInstanceAttribute, ec2:TerminateInstances, ec2:CreateTags]
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                Condition: { StringEquals: { 'ec2:ResourceTag/hannctl:scenario': autocontain } }
+              - Effect: Allow
+                Action: ec2:ModifyInstanceAttribute
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*'
+              - Effect: Allow
+                Action: [ec2:CreateSnapshots, ec2:CreateSnapshot]
+                Resource:
+                  - !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                  - !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:volume/*'
+                  - !Sub 'arn:aws:ec2:${AWS::Region}::snapshot/*'
+              - Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub 'arn:aws:ec2:${AWS::Region}::snapshot/*'
+                Condition: { StringEquals: { 'ec2:CreateAction': [CreateSnapshots, CreateSnapshot] } }
+              - Effect: Allow
+                Action: autoscaling:DetachInstances
+                Resource: !Sub 'arn:aws:autoscaling:${AWS::Region}:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/hannctl-ac-web-asg'
+              - Effect: Allow
+                Action: iam:PutRolePolicy
+                Resource: !GetAtt WebRole.Arn
+              - Effect: Allow
+                Action: ssm:SendCommand
+                Resource:
+                  - !Sub 'arn:aws:ssm:${AWS::Region}::document/AWS-RunShellScript'
+                  - !Sub 'arn:aws:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+              - { Effect: Allow, Action: ssm:GetCommandInvocation, Resource: '*' }
+              - { Effect: Allow, Action: sns:Publish, Resource: !Ref AlertTopic }
+
+  ResponseStateMachine:
+    Type: AWS::StepFunctions::StateMachine
+    Properties:
+      StateMachineName: hannctl-ac-response
+      StateMachineType: STANDARD
+      RoleArn: !GetAtt StateMachineRole.Arn
+      DefinitionSubstitutions:
+        FindFn: !GetAtt FindTargetFn.Arn
+        EvidenceFn: !GetAtt EvidenceFn.Arn
+        ApprovalFn: !GetAtt ApprovalFn.Arn
+        WebRole: !Ref WebRole
+        UntrackSg: !GetAtt UntrackSg.GroupId
+        IsolationSg: !GetAtt IsolationSg.GroupId
+        Topic: !Ref AlertTopic
+      DefinitionString: |
+        {"Comment":"Contain a compromised LearnHub web server without service interruption","StartAt":"FindTarget","States":{
+         "FindTarget":{"Type":"Task","Resource":"arn:aws:states:::lambda:invoke","Parameters":{"FunctionName":"${FindFn}","Payload.$":"$"},"OutputPath":"$.Payload","Next":"IsTarget"},
+         "IsTarget":{"Type":"Choice","Choices":[{"Variable":"$.skip","BooleanEquals":true,"Next":"AlreadyHandled"}],"Default":"MarkIncident"},
+         "AlreadyHandled":{"Type":"Succeed"},
+         "MarkIncident":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ec2:createTags","Parameters":{"Resources.$":"States.Array($.instanceId)","Tags":[{"Key":"hannctl:incident","Value.$":"$.incidentId"}]},"ResultPath":null,"Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"NotifyFailure"}],"Next":"Contain"},
+         "Contain":{"Type":"Parallel","ResultSelector":{"commandId.$":"$[2].cmd.commandId"},"ResultPath":"$.contain","Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"NotifyFailure"}],"Next":"IsolateStep1","Branches":[{"StartAt":"RevokeCredentials","States":{"RevokeCredentials":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:iam:putRolePolicy","Parameters":{"RoleName":"${WebRole}","PolicyName.$":"$.policyName","PolicyDocument.$":"$.revokePolicy"},"End":true}}},{"StartAt":"DetachFromAsg","States":{"DetachFromAsg":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:autoscaling:detachInstances","Parameters":{"AutoScalingGroupName.$":"$.asg","InstanceIds.$":"States.Array($.instanceId)","ShouldDecrementDesiredCapacity":false},"Next":"WaitDraining"},"WaitDraining":{"Type":"Wait","Seconds":35,"End":true}}},{"StartAt":"CollectVolatile","States":{"CollectVolatile":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ssm:sendCommand","Parameters":{"DocumentName":"AWS-RunShellScript","InstanceIds.$":"States.Array($.instanceId)","TimeoutSeconds":60,"Parameters":{"commands":["echo '== date'; date -u", "echo '== processes (newest)'; ps -eo pid,ppid,user,lstart,cmd --sort=start_time | tail -n 15", "echo '== network connections'; ss -tunap", "echo '== scheduled tasks'; ls -la /etc/cron.d 2>/dev/null; cat /etc/cron.d/* 2>/dev/null", "echo '== suspicious files'; ls -la /opt/.cache /var/tmp 2>/dev/null; sha256sum /opt/.cache/* 2>/dev/null", "echo '== activity log'; tail -n 20 /var/tmp/.cache-update.log 2>/dev/null", "true"]}},"ResultSelector":{"commandId.$":"$.Command.CommandId"},"ResultPath":"$.cmd","Next":"WaitCollect"},"WaitCollect":{"Type":"Wait","Seconds":5,"Next":"CheckCollect"},"CheckCollect":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ssm:getCommandInvocation","Parameters":{"CommandId.$":"$.cmd.commandId","InstanceId.$":"$.instanceId"},"ResultSelector":{"status.$":"$.Status"},"ResultPath":"$.cmdStatus","Retry":[{"ErrorEquals":["Ssm.InvocationDoesNotExistException"],"IntervalSeconds":3,"MaxAttempts":5}],"Next":"CollectDone"},"CollectDone":{"Type":"Choice","Choices":[{"Or":[{"Variable":"$.cmdStatus.status","StringEquals":"Pending"},{"Variable":"$.cmdStatus.status","StringEquals":"InProgress"},{"Variable":"$.cmdStatus.status","StringEquals":"Delayed"}],"Next":"WaitCollect"}],"Default":"CollectEnd"},"CollectEnd":{"Type":"Pass","End":true}}}]},
+         "IsolateStep1":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ec2:modifyInstanceAttribute","Parameters":{"InstanceId.$":"$.instanceId","Groups":["${UntrackSg}"]},"ResultPath":null,"Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"NotifyFailure"}],"Next":"WaitUntrack"},
+         "WaitUntrack":{"Type":"Wait","Seconds":3,"Next":"IsolateStep2"},
+         "IsolateStep2":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ec2:modifyInstanceAttribute","Parameters":{"InstanceId.$":"$.instanceId","Groups":["${IsolationSg}"]},"ResultPath":null,"Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"NotifyFailure"}],"Next":"MarkIsolated"},
+         "MarkIsolated":{"Type":"Pass","Parameters":{"at.$":"$$.State.EnteredTime"},"ResultPath":"$.isolated","Next":"Snapshot"},
+         "Snapshot":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ec2:createSnapshots","Parameters":{"InstanceSpecification":{"InstanceId.$":"$.instanceId"},"Description.$":"States.Format('hannctl-ac {} evidence', $.incidentId)","TagSpecifications":[{"ResourceType":"snapshot","Tags":[{"Key":"Name","Value.$":"States.Format('hannctl-ac-{}', $.incidentId)"},{"Key":"Project","Value":"hannctl"},{"Key":"hannctl:scenario","Value":"autocontain"},{"Key":"hannctl:incident","Value.$":"$.incidentId"}]}]},"ResultSelector":{"ids.$":"$.Snapshots[*].SnapshotId"},"ResultPath":"$.snapshots","Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"NotifyFailure"}],"Next":"RecordEvidence"},
+         "RecordEvidence":{"Type":"Task","Resource":"arn:aws:states:::lambda:invoke","Parameters":{"FunctionName":"${EvidenceFn}","Payload":{"incident.$":"$","startedAt.$":"$$.Execution.StartTime"}},"ResultSelector":{"record.$":"$.Payload.record","sha256.$":"$.Payload.sha256","summary.$":"$.Payload.summary"},"ResultPath":"$.evidence","Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"NotifyFailure"}],"Next":"Notify"},
+         "Notify":{"Type":"Task","Resource":"arn:aws:states:::sns:publish","Parameters":{"TopicArn":"${Topic}","Subject.$":"States.Format('[AutoContain] {} isolated', $.instanceId)","Message.$":"$.evidence.summary"},"ResultPath":null,"Next":"WaitApproval"},
+         "WaitApproval":{"Type":"Task","Resource":"arn:aws:states:::lambda:invoke.waitForTaskToken","Parameters":{"FunctionName":"${ApprovalFn}","Payload":{"token.$":"$$.Task.Token","incidentId.$":"$.incidentId","instanceId.$":"$.instanceId"}},"TimeoutSeconds":86400,"ResultPath":null,"Catch":[{"ErrorEquals":["States.ALL"],"ResultPath":"$.error","Next":"KeepForEvidence"}],"Next":"Terminate"},
+         "KeepForEvidence":{"Type":"Succeed"},
+         "Terminate":{"Type":"Task","Resource":"arn:aws:states:::aws-sdk:ec2:terminateInstances","Parameters":{"InstanceIds.$":"States.Array($.instanceId)"},"ResultPath":null,"Next":"Done"},
+         "Done":{"Type":"Succeed"},
+         "NotifyFailure":{"Type":"Task","Resource":"arn:aws:states:::sns:publish","Parameters":{"TopicArn":"${Topic}","Subject":"[AutoContain] automatic response failed - switch to manual response","Message.$":"States.JsonToString($)"},"ResultPath":null,"Next":"Failed"},
+         "Failed":{"Type":"Fail"}
+        }}
+  # 두 탐지 경로(자체 규칙 경보, GuardDuty)가 같은 대응 워크플로를 실행한다
+  EventsRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: hannctl-ac-events-role
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement: [{ Effect: Allow, Principal: { Service: events.amazonaws.com }, Action: sts:AssumeRole }]
+      Policies:
+        - PolicyName: start-response
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement: [{ Effect: Allow, Action: states:StartExecution, Resource: !Ref ResponseStateMachine }]
+  AlarmRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: hannctl-ac-on-c2-alarm
+      Description: C&C DNS alarm -> incident response workflow
+      EventPattern:
+        source: [aws.cloudwatch]
+        detail-type: [CloudWatch Alarm State Change]
+        resources: [!GetAtt C2DnsAlarm.Arn]
+        detail: { state: { value: [ALARM] } }
+      Targets: [{ Id: response, Arn: !Ref ResponseStateMachine, RoleArn: !GetAtt EventsRole.Arn }]
+  GuardDutyRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: hannctl-ac-on-guardduty
+      Description: GuardDuty EC2 finding (severity 4 or higher) -> incident response workflow
+      EventPattern:
+        source: [aws.guardduty]
+        detail-type: [GuardDuty Finding]
+        detail:
+          severity: [{ numeric: ['>=', 4] }]
+          resource: { resourceType: [Instance] }
+      Targets: [{ Id: response, Arn: !Ref ResponseStateMachine, RoleArn: !GetAtt EventsRole.Arn }]
+
+  # ── 감염 시뮬레이터 (감염 이후 행위만 재현)
+  SimulatorDoc:
+    Type: AWS::SSM::Document
+    Properties:
+      Name: hannctl-ac-simulate-infection
+      DocumentType: Command
+      UpdateMethod: NewVersion
+      Content:
+        schemaVersion: '2.2'
+        description: Reproduce post-compromise behavior on a lab web server (no real malware)
+        mainSteps:
+          - action: aws:runShellScript
+            name: simulate
+            inputs:
+              timeoutSeconds: '300'
+              runCommand:
+                - !Sub
+                  - |
+                    mkdir -p /opt/.cache /etc/cron.d
+                    printf '#!/bin/bash\n# simulated miner for the lab - does nothing\nwhile true; do sleep 60; done\n' > /opt/.cache/.kworker
+                    chmod +x /opt/.cache/.kworker
+                    echo '*/5 * * * * root /opt/.cache/.kworker' > /etc/cron.d/sys-update
+                    cat > /var/tmp/.update.sh <<'SIM'
+                    L=/var/tmp/.cache-update.log
+                    log() { echo "$(date -u +%H:%M:%S) $*" >> $L; }
+                    log "persistence: /opt/.cache/.kworker, /etc/cron.d/sys-update"
+                    nohup /opt/.cache/.kworker >/dev/null 2>&1 &
+                    log "c2: query ${Domain}"
+                    for i in 1 2 3; do getent hosts ${Domain} >/dev/null; curl -s -m 2 -o /dev/null http://${Domain}/; done
+                    ( for i in $(seq 1 60); do
+                        r=$(AWS_MAX_ATTEMPTS=1 aws s3 cp s3://${DataBucket}/students.csv - --region ${AWS::Region} --cli-connect-timeout 2 --cli-read-timeout 2 2>&1 >/dev/null)
+                        if [ $? -eq 0 ]; then log "s3: students.csv read OK"
+                        elif echo "$r" | grep -q -E '403|Forbidden|AccessDenied'; then log "s3: DENIED"
+                        else log "s3: NETWORK FAIL"; fi
+                        sleep 3; done ) &
+                    log "scan: 10.40.10.0/24 10.40.11.0/24 10.40.20.0/24 ports 22,3306"
+                    for r in 1 2; do for net in 10.40.10 10.40.11 10.40.20; do for h in $(seq 4 40); do for p in 22 3306; do timeout 0.2 bash -c "</dev/tcp/$net.$h/$p" 2>/dev/null; done; done; done; done
+                    log "scan: done"
+                    wait
+                    SIM
+                    nohup bash /var/tmp/.update.sh >/dev/null 2>&1 &
+                    echo "infection started $(date -u +%H:%M:%S) UTC: persistence, C2 query, S3 reads, internal scan"
+                  - { Domain: !FindInMap [Lab, C2, Domain] }
+
+  # ── SOC 대시보드
+  SocDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: hannctl-ac-soc
+      DashboardBody: !Sub |
+        {"widgets":[
+         {"type":"metric","x":0,"y":0,"width":8,"height":6,"properties":{"title":"C&C 도메인 DNS 질의","region":"${AWS::Region}","stat":"Sum","period":60,
+          "metrics":[["hannctl/autocontain","C2DnsQuery"]]}},
+         {"type":"metric","x":8,"y":0,"width":8,"height":6,"properties":{"title":"거부된 연결 (내부 스캔)","region":"${AWS::Region}","stat":"Sum","period":60,
+          "metrics":[["hannctl/autocontain","RejectedFlows"]]}},
+         {"type":"metric","x":16,"y":0,"width":8,"height":6,"properties":{"title":"대응 워크플로 실행","region":"${AWS::Region}","stat":"Sum","period":60,
+          "metrics":[["AWS/States","ExecutionsStarted","StateMachineArn","${ResponseStateMachine}"],[".","ExecutionsSucceeded",".","."],[".","ExecutionsFailed",".","."]]}},
+         {"type":"metric","x":0,"y":6,"width":24,"height":6,"properties":{"title":"ALB 정상 대상 수","region":"${AWS::Region}","stat":"Minimum","period":60,
+          "metrics":[["AWS/ApplicationELB","HealthyHostCount","TargetGroup","${WebTg.TargetGroupFullName}","LoadBalancer","${Alb.LoadBalancerFullName}"]]}}
+        ]}
+
+Outputs:
+  AlbUrl:
+    Description: Service URL
+    Value: !Sub http://${Alb.DNSName}
+  DataBucket:
+    Value: !Ref DataBucket
+  EvidenceBucket:
+    Value: !Ref EvidenceBucket
+  WebAsgName:
+    Value: !Ref WebAsg
+  ForensicInstanceId:
+    Value: !Ref ForensicServer
+  ForensicAz:
+    Value: !GetAtt ForensicServer.AvailabilityZone
+  StateMachineArn:
+    Value: !Ref ResponseStateMachine
+  IsolationSgId:
+    Value: !GetAtt IsolationSg.GroupId
+  DnsLogGroup:
+    Value: !Ref DnsLogGroup
+  AlertTopicArn:
+    Value: !Ref AlertTopic
