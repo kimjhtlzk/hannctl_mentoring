@@ -18,7 +18,7 @@
 | [9](#9단계--재발-방지-dns-firewall) | 재발 방지 (DNS Firewall) | ① | 3분 |
 | [10](#10단계--종료-승인) | 종료 승인 | ③ | 1분 |
 | [11](#11단계--guardduty-탐지-결과-확인) | GuardDuty 탐지 결과 확인 | ④ | 2분 |
-| [12](#12단계--전체-삭제) | 전체 삭제 | 전원 | 7분 |
+| [12](#12단계--전체-삭제) | 전체 삭제 | 전원 | 5분 |
 
 담당: ① 네트워크 · ② 서버·데이터 · ③ 자동 대응 · ④ SOC
 
@@ -147,7 +147,7 @@ source ~/autocontain.env && echo $ALB
 
 **담당** 전원
 
-`echo $ALB` 로 나온 주소를 **내 PC 의 브라우저 주소창**에 붙여 넣는다. 새로고침할 때마다 **응답한 서버**의 인스턴스 ID 와 가용 영역이 바뀐다(ALB 가 두 서버에 번갈아 보냄). **수강생 데이터**는 웹 서버가 S3 VPC 엔드포인트를 거쳐 읽어 온 것이다.
+`echo $ALB` 로 나온 주소를 **내 PC 의 브라우저 주소창**에 붙여 넣는다. 새로고침하면 **응답한 서버**의 인스턴스 ID 와 가용 영역이 바뀐다(ALB 가 두 서버에 요청을 나눠 보냄). **수강생 데이터**는 웹 서버가 S3 VPC 엔드포인트를 거쳐 읽어 온 것이다.
 
 ![LearnHub 메인 화면](img/03-main.jpg)
 
@@ -158,7 +158,7 @@ for i in 1 2 3 4; do curl -s $ALB/ | grep -o 'i-[0-9a-f]*' | head -1; done
 aws s3 cp s3://$DATA/students.csv -
 ```
 
-**정상이면** 인스턴스 ID 2개가 번갈아 나오고, S3 읽기는 `An error occurred (403) … Forbidden` 으로 실패한다. CloudShell 은 관리자 권한이지만, 버킷 정책이 **VPC 엔드포인트를 거치지 않은 요청을 모두 거부**하기 때문이다. 수강생 데이터는 VPC 안의 서버에서만 읽을 수 있다.
+**정상이면** 인스턴스 ID 2개가 섞여 나오고, S3 읽기는 `An error occurred (403) … Forbidden` 으로 실패한다. CloudShell 은 관리자 권한이지만, 버킷 정책이 **VPC 엔드포인트를 거치지 않은 요청을 모두 거부**하기 때문이다. 수강생 데이터는 VPC 안의 서버에서만 읽을 수 있다.
 
 ![요청 분배와 데이터 접근 통제](img/03-curl.jpg)
 
@@ -211,7 +211,7 @@ executions
 
 ![탐지 확인](img/05-detect.jpg)
 
-> 경보가 아직 `OK` 이고 실행 기록이 비어 있으면, DNS 로그가 CloudWatch 로 들어오는 데 시간이 걸리는 것이다. 30초 뒤 같은 상자를 다시 실행한다.
+> 경보가 아직 `OK` 이거나 실행 기록이 비어 있으면, DNS 로그가 CloudWatch 로 들어와 경보가 판단하기까지 시간이 걸리는 것이다(첫 질의 후 보통 1분 안팎). 30초 뒤 같은 상자를 다시 실행한다.
 
 대응 과정은 콘솔에서 본다. 검색창에 `Step Functions` → **상태 머신 → hannctl-ac-response** → 실행 목록의 **실행 중** 항목을 연다. **그래프 보기**에서 단계가 하나씩 초록색(성공)으로 바뀌고, 1분쯤 뒤 **WaitApproval**(종료 승인 대기)에서 멈춘다. 권한 회수 · 그룹 분리 · 휘발성 정보 수집이 나란히(Parallel) 실행된 것이 보인다.
 
@@ -362,7 +362,7 @@ EOF
 - 첫 줄: `마운트 옵션: ro,noexec` — 읽기 전용 · 실행 금지로 마운트됐다
 - **심어진 파일**: `.kworker` 와 그 SHA-256 해시. 7단계 휘발성 정보의 해시와 **같다** → 격리 직전 메모리에서 실행 중이던 파일과 디스크의 파일이 같은 것임을 확인
 - **예약 작업**: `*/5 * * * * root /opt/.cache/.kworker`
-- **활동 기록**: 지속성 확보 → C&C 질의 → 스캔 시작 → `s3: students.csv read OK` → **`s3: DENIED`**. OK 에서 DENIED 로 바뀐 시각이 6단계에서 **권한을 회수한 시각**이다. 그 뒤로 기록이 끊긴 것은 격리 직후 스냅샷을 찍었기 때문이다
+- **활동 기록**: 지속성 확보 → C&C 질의 → 스캔 시작 → `s3: students.csv read OK` → `scan: done` → **`s3: DENIED`**. OK 에서 DENIED 로 바뀐 시각이 6단계에서 **권한을 회수한 시각**이다. 그 뒤로 기록이 끊긴 것은 격리 직후 스냅샷을 찍었기 때문이다
 - 마지막 줄: 분석 결과가 증거 보관소에 올라갔다(Object Lock 으로 보호됨)
 
 ![포렌식 분석](img/08-forensic.jpg)
@@ -438,7 +438,7 @@ IDS=$(aws guardduty list-findings --detector-id $DET --finding-criteria "{\"Crit
 [ -n "$IDS" ] && aws guardduty get-findings --detector-id $DET --finding-ids $IDS --query 'Findings[].{"유형":Type,"심각도":Severity,"횟수":Service.Count}' --output table || echo "아직 탐지 결과가 없다. 3분 뒤 다시 실행한다"
 ```
 
-**정상이면** 유형 `Backdoor:EC2/C&CActivity.B!DNS`, 심각도 8 이 나온다. 자체 규칙이 1분 안에 먼저 대응했고, GuardDuty 는 몇 분 뒤 같은 위협을 독립적으로 확인한 두 번째 탐지 경로다.
+**정상이면** 유형 `Backdoor:EC2/C&CActivity.B!DNS`, 심각도 8 이 나온다. 자체 규칙이 1분 안팎에 먼저 대응했고, GuardDuty 는 몇 분 뒤 같은 위협을 독립적으로 확인한 두 번째 탐지 경로다.
 
 ![GuardDuty 결과 조회](img/11-guardduty-cli.jpg)
 
@@ -452,7 +452,7 @@ IDS=$(aws guardduty list-findings --detector-id $DET --finding-criteria "{\"Crit
 bash cleanup.sh
 ```
 
-대응 자동화가 스택 밖에서 만든 리소스(분석용 볼륨, 격리 인스턴스, 권한 회수 정책, 스냅샷, 증거 파일)를 먼저 정리하고, CloudFormation 스택을 지운 뒤(약 5분, 30초마다 진행 상황이 출력된다), 남은 리소스가 없는지 확인한다. 증거 보관소의 파일은 거버넌스 보존을 해제하는 특별 권한(`--bypass-governance-retention`)으로 지운다.
+대응 자동화가 스택 밖에서 만든 리소스(분석용 볼륨, 격리 인스턴스, 권한 회수 정책, 스냅샷, 증거 파일)를 먼저 정리하고, CloudFormation 스택을 지운 뒤(약 3~5분, 30초마다 진행 상황이 출력된다), 남은 리소스가 없는지 확인한다. 증거 보관소의 파일은 거버넌스 보존을 해제하는 특별 권한(`--bypass-governance-retention`)으로 지운다.
 
 ![삭제 시작](img/12-cleanup-start.jpg)
 
