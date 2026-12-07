@@ -87,7 +87,7 @@ aws cloudformation create-stack --stack-name hannctl-autocontain \
 
 ![스택 리소스 생성 중](img/01-cfn-progress.jpg)
 
-CloudShell 로 돌아와 다 만들어질 때까지 기다린다(약 4분, 그동안 아무것도 출력되지 않는다).
+CloudShell 로 돌아와 다 만들어질 때까지 기다린다(약 4~5분, 그동안 아무것도 출력되지 않는다).
 
 ```bash
 aws cloudformation wait stack-create-complete --stack-name hannctl-autocontain && echo "인프라 생성 완료"
@@ -207,7 +207,7 @@ executions
 
 - `dnslog`: 감염 서버(`$VICTIM`)가 `guarddutyc2activityb.com.` 을 질의한 기록. 결과는 `NOERROR`(주소를 받아 감), DNS Firewall 칸은 `-`(아직 차단 규칙 없음). 맨 앞 숫자는 같은 질의 횟수, 시각은 UTC 다.
 - 경보 `hannctl-ac-c2-dns` 상태가 `ALARM`
-- `executions`: 대응 워크플로가 `자체 규칙(경보)` 로 시작되어 `RUNNING`
+- `executions`: 대응 워크플로가 `자체 규칙(경보)` 로 시작되어 `RUNNING`. 워크플로의 마지막 단계가 사람의 종료 승인이라, 격리가 끝난 뒤에도 승인 전까지 `RUNNING` 으로 남는다
 
 ![탐지 확인](img/05-detect.jpg)
 
@@ -319,6 +319,8 @@ TAGS="ResourceType=volume,Tags=[{Key=Name,Value=hannctl-ac-evidence-volume},{Key
 
 **정상이면** `스냅샷 준비 완료: snap-…`, 그리고 감염 서버는 `ap-northeast-2b`, 분석 서버는 `ap-northeast-2a` 다.
 
+![스냅샷과 가용 영역 확인](img/08-snap.jpg)
+
 감염 서버가 있던 **b 영역에 볼륨을 복원해** 분석 서버에 붙여 본다.
 
 ```bash
@@ -343,7 +345,7 @@ aws ec2 wait volume-in-use --volume-ids $EV && sleep 5 && echo "분석 서버에
 
 ```bash
 run $FORENSIC "INC=$INC; EVIDENCE=$EVIDENCE; $(cat <<'EOF'
-mount -o ro,noexec,nouuid /dev/nvme1n1p1 /mnt/evidence && findmnt -n -o TARGET,OPTIONS /mnt/evidence | cut -c1-30
+mount -o ro,noexec,nouuid /dev/nvme1n1p1 /mnt/evidence && echo "마운트 옵션: $(findmnt -n -o OPTIONS /mnt/evidence | tr , '\n' | grep -xE 'ro|noexec' | paste -sd, -)"
 {
 echo "== 심어진 파일"; ls -la /mnt/evidence/opt/.cache/; sha256sum /mnt/evidence/opt/.cache/.kworker
 echo "== 예약 작업"; cat /mnt/evidence/etc/cron.d/sys-update
@@ -357,7 +359,7 @@ EOF
 
 **정상이면**
 
-- 첫 줄: `/mnt/evidence ro,…` — 읽기 전용으로 마운트됐다
+- 첫 줄: `마운트 옵션: ro,noexec` — 읽기 전용 · 실행 금지로 마운트됐다
 - **심어진 파일**: `.kworker` 와 그 SHA-256 해시. 7단계 휘발성 정보의 해시와 **같다** → 격리 직전 메모리에서 실행 중이던 파일과 디스크의 파일이 같은 것임을 확인
 - **예약 작업**: `*/5 * * * * root /opt/.cache/.kworker`
 - **활동 기록**: 지속성 확보 → C&C 질의 → 스캔 시작 → `s3: students.csv read OK` → **`s3: DENIED`**. OK 에서 DENIED 로 바뀐 시각이 6단계에서 **권한을 회수한 시각**이다. 그 뒤로 기록이 끊긴 것은 격리 직후 스냅샷을 찍었기 때문이다
@@ -382,6 +384,8 @@ aws cloudformation wait stack-update-complete --stack-name hannctl-autocontain &
 ```
 
 **정상이면** `StackId` 가 출력되고, 1분 30초쯤 뒤 `DNS Firewall 적용 완료` 가 나온다.
+
+![DNS Firewall 적용](img/09-update.jpg)
 
 차단이 되는지 **분석 서버**에서 C&C 도메인을 물어본다. 웹 서버에서 시험하면, 차단되더라도 GuardDuty 가 "C&C 도메인을 질의한 서버"로 탐지해 그 서버까지 자동 격리된다. 분석 서버는 자동 대응 대상(`hannctl:role=web`)이 아니다.
 
@@ -420,7 +424,9 @@ aws ec2 describe-instances --instance-ids $VICTIM --query 'Reservations[0].Insta
 
 **담당** ④ SOC
 
-GuardDuty 탐지 결과는 감염 후 5~15분 뒤에 나온다. 콘솔 검색창에 `GuardDuty` → 왼쪽 **결과(Findings)** 를 연다. `Backdoor:EC2/C&CActivity.B!DNS` 결과를 누르면 오른쪽에 대상 인스턴스(감염 서버), 질의한 도메인(`guarddutyc2activityb.com`), 심각도(High)가 보인다.
+GuardDuty 탐지 결과는 감염 후 3~15분 뒤에 나온다. 콘솔 검색창에 `GuardDuty` → 왼쪽 **결과(Findings)** 를 연다. **"The EC2 instance i-… queried a known Command & Control server domain name."** 결과를 누르면 오른쪽에 유형 `Backdoor:EC2/C&CActivity.B!DNS`, 심각도 `HIGH`, 대상 인스턴스(감염 서버)가 보인다.
+
+> 목록에 `…invoked using root credentials` 결과(Low)가 함께 보이면, 루트 계정으로 로그인해 실습했다는 뜻이다. GuardDuty 는 루트 계정 사용도 위험 신호로 기록한다. 평소에는 관리자 권한의 IAM 사용자를 쓰는 것이 안전하다.
 
 ![GuardDuty 탐지 결과](img/11-guardduty.jpg)
 
@@ -429,10 +435,10 @@ CloudShell 에서는 감염 서버에 대한 결과만 골라 볼 수 있다.
 ```bash
 DET=$(aws guardduty list-detectors --query 'DetectorIds[0]' --output text)
 IDS=$(aws guardduty list-findings --detector-id $DET --finding-criteria "{\"Criterion\":{\"resource.instanceDetails.instanceId\":{\"Eq\":[\"$VICTIM\"]}}}" --query FindingIds --output text)
-[ -n "$IDS" ] && aws guardduty get-findings --detector-id $DET --finding-ids $IDS --query 'Findings[].{"유형":Type,"심각도":Severity,"횟수":Service.Count}' --output table || echo "아직 탐지 결과가 없다. 5분 뒤 다시 실행한다"
+[ -n "$IDS" ] && aws guardduty get-findings --detector-id $DET --finding-ids $IDS --query 'Findings[].{"유형":Type,"심각도":Severity,"횟수":Service.Count}' --output table || echo "아직 탐지 결과가 없다. 3분 뒤 다시 실행한다"
 ```
 
-**정상이면** 유형 `Backdoor:EC2/C&CActivity.B!DNS`, 심각도 8 이 나온다. 자체 규칙이 30초 만에 먼저 대응했고, GuardDuty 는 몇 분 뒤 같은 위협을 독립적으로 확인한 두 번째 탐지 경로다.
+**정상이면** 유형 `Backdoor:EC2/C&CActivity.B!DNS`, 심각도 8 이 나온다. 자체 규칙이 1분 안에 먼저 대응했고, GuardDuty 는 몇 분 뒤 같은 위협을 독립적으로 확인한 두 번째 탐지 경로다.
 
 ![GuardDuty 결과 조회](img/11-guardduty-cli.jpg)
 

@@ -118,7 +118,7 @@ dnslog() { aws logs filter-log-events --log-group-name /hannctl/autocontain/dns 
 
 # executions : 대응 워크플로 실행 기록 (시작 시각 · 상태 · 탐지 경로 · 결과)
 executions() { local e
-  for e in $(aws stepfunctions list-executions --state-machine-arn $SFN --query 'reverse(executions)[].executionArn' --output text); do
+  for e in $(aws stepfunctions list-executions --state-machine-arn $SFN --query 'sort_by(executions,&startDate)[].executionArn' --output text); do
     aws stepfunctions describe-execution --execution-arn $e --output json | jq -r '[(.startDate[11:19]), .status,
       (.input | fromjson | if .source == "aws.guardduty" then "GuardDuty     " else "자체 규칙(경보)" end),
       (if .status == "SUCCEEDED" then (.output | fromjson | if .skip then "건너뜀: 이미 처리했거나 대상 아님" else "격리 후 종료까지 완료" end)
